@@ -39,6 +39,8 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.navigationBarsPadding
 import cn.feifeiduck.ducklog.theme.AccentId
 import cn.feifeiduck.ducklog.theme.DucklogMotion
 import cn.feifeiduck.ducklog.theme.DucklogTokens
@@ -284,6 +287,102 @@ fun AccentSwitcher(
     }
 }
 
+/** 浅色通透极简扁平 Ymovie 品牌标识（随主色调动态联动）。 */
+@Composable
+fun YmovieLogo(
+    size: Dp = 64.dp,
+    corner: Dp = size * 0.28f,
+    modifier: Modifier = Modifier,
+) {
+    val accent = LocalAccent.current
+    Box(
+        modifier
+            .size(size)
+            .clip(RoundedCornerShape(corner))
+            .background(
+                Brush.linearGradient(
+                    listOf(Color(0xFFFFFDF9), accent.soft2, accent.soft)
+                )
+            )
+            .border(1.dp, Color(0xCCFFFFFF), RoundedCornerShape(corner)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.fillMaxSize().padding(size * 0.17f)) {
+            val w = this.size.width
+            val h = this.size.height
+
+            // 右上→左下 丝带（浅暖金/主色渐变）
+            val rightRibbon = Path().apply {
+                moveTo(w * 0.62f, h * 0.06f)
+                lineTo(w * 0.88f, h * 0.06f)
+                quadraticTo(w * 0.94f, h * 0.06f, w * 0.91f, h * 0.14f)
+                lineTo(w * 0.44f, h * 0.92f)
+                quadraticTo(w * 0.41f, h * 0.97f, w * 0.35f, h * 0.97f)
+                lineTo(w * 0.19f, h * 0.97f)
+                quadraticTo(w * 0.13f, h * 0.97f, w * 0.16f, h * 0.89f)
+                lineTo(w * 0.56f, h * 0.11f)
+                quadraticTo(w * 0.58f, h * 0.06f, w * 0.62f, h * 0.06f)
+                close()
+            }
+            drawPath(
+                path = rightRibbon,
+                brush = Brush.linearGradient(
+                    colors = listOf(accent.a2.copy(alpha = 0.90f), accent.a4.copy(alpha = 0.86f)),
+                    start = Offset(w * 0.85f, 0f),
+                    end = Offset(w * 0.2f, h),
+                ),
+            )
+
+            // 左上→中下 丝带（通透暖珊瑚/主色）
+            val leftRibbon = Path().apply {
+                moveTo(w * 0.12f, h * 0.06f)
+                lineTo(w * 0.36f, h * 0.06f)
+                quadraticTo(w * 0.41f, h * 0.06f, w * 0.44f, h * 0.12f)
+                lineTo(w * 0.64f, h * 0.50f)
+                lineTo(w * 0.51f, h * 0.72f)
+                quadraticTo(w * 0.48f, h * 0.77f, w * 0.44f, h * 0.71f)
+                lineTo(w * 0.09f, h * 0.14f)
+                quadraticTo(w * 0.06f, h * 0.06f, w * 0.12f, h * 0.06f)
+                close()
+            }
+            drawPath(
+                path = leftRibbon,
+                brush = Brush.linearGradient(
+                    colors = listOf(accent.a3.copy(alpha = 0.86f), accent.a4.copy(alpha = 0.82f)),
+                    start = Offset(w * 0.1f, 0f),
+                    end = Offset(w * 0.6f, h * 0.75f),
+                ),
+            )
+
+            // 叠层通透播放三角（带镂空负空间）
+            val playPrism = Path().apply {
+                fillType = PathFillType.EvenOdd
+                moveTo(w * 0.36f, h * 0.25f)
+                quadraticTo(w * 0.36f, h * 0.18f, w * 0.43f, h * 0.22f)
+                lineTo(w * 0.82f, h * 0.45f)
+                quadraticTo(w * 0.88f, h * 0.49f, w * 0.82f, h * 0.53f)
+                lineTo(w * 0.43f, h * 0.76f)
+                quadraticTo(w * 0.36f, h * 0.80f, w * 0.36f, h * 0.73f)
+                close()
+
+                // 内部留白小播放键
+                moveTo(w * 0.47f, h * 0.37f)
+                lineTo(w * 0.68f, h * 0.49f)
+                lineTo(w * 0.47f, h * 0.61f)
+                close()
+            }
+            drawPath(
+                path = playPrism,
+                brush = Brush.linearGradient(
+                    colors = listOf(accent.a3.copy(alpha = 0.78f), accent.blue.copy(alpha = 0.78f)),
+                    start = Offset(w * 0.36f, h * 0.22f),
+                    end = Offset(w * 0.86f, h * 0.65f),
+                ),
+            )
+        }
+    }
+}
+
 /** Compact 形态：悬浮胶囊 Dock。 */
 @Composable
 fun FloatingDock(
@@ -295,6 +394,7 @@ fun FloatingDock(
     val accent = LocalAccent.current
     Row(
         modifier
+            .navigationBarsPadding()
             .height(64.dp)
             .fillMaxWidth(0.88f)
             .glassSurface(999.dp, elevated = true)
@@ -335,12 +435,7 @@ fun NavRail(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            Modifier.size(38.dp).clip(RoundedCornerShape(13.dp))
-                .background(Brush.linearGradient(listOf(Color(0xFFFFF9EE), accent.a2)))
-                .border(1.dp, Color.White, RoundedCornerShape(13.dp)),
-            contentAlignment = Alignment.Center,
-        ) { Text("D", color = accent.dark, fontWeight = FontWeight(800)) }
+        YmovieLogo(size = 40.dp, corner = 13.dp)
         Spacer(Modifier.height(8.dp))
         tabs.forEachIndexed { index, (label, icon) ->
             val on = index == selected

@@ -41,6 +41,15 @@ data class TokenResponse(
     @SerialName("created_at") val createdAt: Long? = null,
 )
 
+@Serializable
+data class DeviceCodeResponse(
+    @SerialName("device_code") val deviceCode: String,
+    @SerialName("user_code") val userCode: String,
+    @SerialName("verification_url") val verificationUrl: String,
+    @SerialName("expires_in") val expiresIn: Int = 600,
+    val interval: Int = 5,
+)
+
 sealed interface OAuthResult {
     data class Code(val code: String, val state: String?) : OAuthResult
     data object Denied : OAuthResult
@@ -87,13 +96,58 @@ object DucklogOAuth {
         .appendQueryParameter("state", state)
         .build()
 
-    /** 通过 Custom Tab 跳转到 Ducklog 托管的网页授权页。 */
+    /** 通过 Custom Tab 跳转到 Ducklog 托管的网页授权页或网页设置。 */
     fun openWebAuthorization(context: Context, uri: Uri) {
         CustomTabsIntent.Builder()
             .setShowTitle(true)
             .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
             .build()
             .launchUrl(context, uri)
+    }
+
+    fun openWebUrl(context: Context, url: String) {
+        openWebAuthorization(context, Uri.parse(url))
+    }
+
+    suspend fun requestDeviceCode(authDomain: String, clientId: String): DeviceCodeResponse =
+        withContext(Dispatchers.IO) {
+            val body = """{"client_id":"$clientId"}"""
+                .toRequestBody("application/json".toMediaType())
+            val request = Request.Builder()
+                .url("https://$authDomain/oauth/device/code")
+                .header("Content-Type", "application/json")
+                .post(body)
+                .build()
+            http.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    error("设备码请求失败 (${response.code}): $raw")
+                }
+                json.decodeFromString<DeviceCodeResponse>(raw)
+            }
+        }
+
+    /** 轮询设备码换取令牌；未授权时返回 null，超时或拒绝时抛出异常。 */
+    suspend fun pollDeviceToken(
+        authDomain: String,
+        clientId: String,
+        deviceCode: String,
+    ): TokenResponse? = withContext(Dispatchers.IO) {
+        val body = """{"code":"$deviceCode","client_id":"$clientId"}"""
+            .toRequestBody("application/json".toMediaType())
+        val request = Request.Builder()
+            .url("https://$authDomain/oauth/device/token")
+            .header("Content-Type", "application/json")
+            .post(body)
+            .build()
+        http.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            when (response.code) {
+                200 -> json.decodeFromString<TokenResponse>(raw)
+                400 -> null // authorization_pending
+                else -> error("设备码授权失败 (${response.code}): $raw")
+            }
+        }
     }
 
     fun parseCallback(intent: Intent?, expectedState: String): OAuthResult {

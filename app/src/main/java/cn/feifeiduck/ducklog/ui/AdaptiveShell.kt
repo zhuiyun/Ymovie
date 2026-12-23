@@ -103,72 +103,75 @@ fun AdaptiveShell(
     compactContent: @Composable () -> Unit,
 ) {
     val accent = LocalAccent.current
-    when (layout) {
-        WindowLayout.COMPACT -> {
-            Box(Modifier.fillMaxSize()) {
-                compactContent()
-                FloatingDock(
-                    tabs = tabs, selected = selectedTab, onSelect = onTabSelect,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
-                )
+    Box(Modifier.fillMaxSize()) {
+        AuroraBackground()
+        when (layout) {
+            WindowLayout.COMPACT -> {
+                Box(Modifier.fillMaxSize()) {
+                    compactContent()
+                    FloatingDock(
+                        tabs = tabs, selected = selectedTab, onSelect = onTabSelect,
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
+                    )
+                }
             }
-        }
 
-        WindowLayout.FOLDABLE_UNFOLDED, WindowLayout.EXPANDED -> {
-            Row(Modifier.fillMaxSize().background(DucklogTokens.ScreenTop)) {
-                NavRail(tabs = tabs, selected = selectedTab, onSelect = onTabSelect)
-                Box(
-                    Modifier
-                        .fillMaxHeight()
-                        .width(320.dp)
-                        .background(Color(0xB3FFFFFF))
-                        .padding(16.dp)
-                ) { listPane() }
-                if (layout == WindowLayout.FOLDABLE_UNFOLDED) {
-                    // 折痕视觉指示：细渐变线 + 白色高光，不遮挡内容
+            WindowLayout.FOLDABLE_UNFOLDED, WindowLayout.EXPANDED -> {
+                Row(Modifier.fillMaxSize()) {
+                    NavRail(tabs = tabs, selected = selectedTab, onSelect = onTabSelect)
                     Box(
                         Modifier
                             .fillMaxHeight()
-                            .width(2.dp)
+                            .width(320.dp)
+                            .background(Color(0x9EFFFFFF))
+                            .padding(16.dp)
+                    ) { listPane() }
+                    if (layout == WindowLayout.FOLDABLE_UNFOLDED) {
+                        // 折痕视觉指示：细渐变线 + 白色高光，不遮挡内容
+                        Box(
+                            Modifier
+                                .fillMaxHeight()
+                                .width(2.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, accent.deep.copy(alpha = 0.22f), Color.Transparent)
+                                    )
+                                )
+                        )
+                    }
+                    Box(Modifier.fillMaxSize().padding(18.dp)) { detailPane() }
+                }
+            }
+
+            WindowLayout.FOLDABLE_FLEX -> {
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 22.dp, vertical = 16.dp)) {
+                        listPane()
+                    }
+                    // 铰链区域留白，避免误触
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(10.dp)
                             .background(
                                 Brush.verticalGradient(
-                                    listOf(Color.Transparent, accent.deep.copy(alpha = 0.22f), Color.Transparent)
+                                    listOf(
+                                        Color(0x1A96735A),
+                                        Color(0x4296735A),
+                                        Color(0xCCFFFFFF),
+                                        Color(0x0F96735A),
+                                    )
                                 )
                             )
                     )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .background(Color(0x74FFFFFF))
+                            .padding(horizontal = 22.dp, vertical = 24.dp)
+                    ) { detailPane() }
                 }
-                Box(Modifier.fillMaxSize().padding(18.dp)) { detailPane() }
-            }
-        }
-
-        WindowLayout.FOLDABLE_FLEX -> {
-            Column(Modifier.fillMaxSize().background(DucklogTokens.ScreenTop)) {
-                Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 22.dp, vertical = 16.dp)) {
-                    listPane()
-                }
-                // 铰链区域留白，避免误触
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color(0x1A96735A),
-                                    Color(0x4296735A),
-                                    Color(0xCCFFFFFF),
-                                    Color(0x0F96735A),
-                                )
-                            )
-                        )
-                )
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .background(Color(0x74FFFFFF))
-                        .padding(horizontal = 22.dp, vertical = 24.dp)
-                ) { detailPane() }
             }
         }
     }

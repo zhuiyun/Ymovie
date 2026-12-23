@@ -17,10 +17,22 @@ android {
         versionName = "1.0.0"
 
         // 在「设置 → 开发者应用」登记后填入实际值
-        buildConfigField("String", "DUCKLOG_CLIENT_ID", "\"YOUR_CLIENT_ID\"")
-        buildConfigField("String", "DUCKLOG_AUTH_DOMAIN", "\"auth.feifeiduck.cn\"")
-        buildConfigField("String", "DUCKLOG_API_DOMAIN", "\"api.feifeiduck.cn\"")
+        buildConfigField("String", "DUCKLOG_CLIENT_ID", "\"0ad81ba40c7eb194e600632a7da4a28ce5cb67c5e0f67771\"")
+        buildConfigField("String", "DUCKLOG_AUTH_DOMAIN", "\"ducklog.feifeiduck.cn\"")
+        buildConfigField("String", "DUCKLOG_API_DOMAIN", "\"ducklog-api.feifeiduck.cn\"")
         buildConfigField("String", "DUCKLOG_REDIRECT_URI", "\"ducklog://oauth/callback\"")
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
     }
 
     buildFeatures {

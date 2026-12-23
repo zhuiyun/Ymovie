@@ -5,20 +5,19 @@ import cn.feifeiduck.ducklog.BuildConfig
 import cn.feifeiduck.ducklog.auth.DucklogOAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import kotlin.coroutines.cancellation.CancellationException
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 /**
- * Ducklog API 客户端（兼容 Trakt API v2 核心子集）。
+ * Ducklog API 客户端（OAuth Bearer + Trakt API v2 兼容协议）。
+ * - 域名：https://ducklog-api.feifeiduck.cn
  * - 必填请求头：trakt-api-key / trakt-api-version: 2 / Authorization: Bearer
- * - 401 刷新令牌并重试一次；429 按 Retry-After 退避
- * - SSE：GET /api/now-watching/stream 实时「正在观看」
+ * - 401 自动使用 refresh_token 刷新并重试一次；429 按 Retry-After 退避
  */
 class DucklogApi(private val context: Context) {
     private val http = OkHttpClient()
@@ -38,18 +37,19 @@ class DucklogApi(private val context: Context) {
                 .header("trakt-api-key", BuildConfig.DUCKLOG_CLIENT_ID)
                 .header("trakt-api-version", "2")
                 .header("Authorization", "Bearer $accessToken")
-            if (jsonBody != null) {
-                builder.header("Content-Type", "application/json")
-                    .post(jsonBody.toRequestBody("application/json".toMediaType()))
-            } else {
-                builder.get()
+            when (method) {
+                "POST" -> builder.header("Content-Type", "application/json")
+                    .post((jsonBody ?: "{}").toRequestBody("application/json".toMediaType()))
+                "DELETE" -> builder.delete()
+                else -> builder.get()
             }
 
             http.newCall(builder.build()).execute().use { response ->
                 when (response.code) {
-                    200, 201 -> return@withContext response.body?.string().orEmpty()
+                    200, 201 -> return@withContext response.body.string()
+                    204 -> return@withContext ""
                     401 -> {
-                        if (retriedRefresh) error("令牌刷新后仍返回 401")
+                        if (retriedRefresh) error("令牌刷新后仍返回 401，请重新登录")
                         val refresh = DucklogOAuth.currentRefreshToken(context)
                             ?: error("缺少 refresh_token，请重新授权")
                         val fresh = DucklogOAuth.refresh(
@@ -65,8 +65,8 @@ class DucklogApi(private val context: Context) {
                         val seconds = response.header("Retry-After")?.toLongOrNull() ?: 2L
                         delay(seconds * 1000)
                     }
-                    409 -> return@withContext "{}" // 重复 scrobble，幂等忽略
-                    else -> error("Ducklog API ${response.code}: ${response.message}")
+                    409 -> return@withContext "{}"
+                    else -> error("Ducklog API ${response.code}: ${response.body.string().take(160)}")
                 }
             }
         }
@@ -74,51 +74,30 @@ class DucklogApi(private val context: Context) {
         ""
     }
 
-    suspend fun dashboard(): String = executeRequest("/api/dashboard")
-    suspend fun history(page: Int = 1, limit: Int = 20): String =
-        executeRequest("/api/history?page=$page&limit=$limit")
-    suspend fun progress(): String = executeRequest("/api/progress")
-    suspend fun calendar(): String = executeRequest("/api/calendar")
-    suspend fun watchlist(): String = executeRequest("/api/watchlist")
-    suspend fun me(): String = executeRequest("/api/me")
-    suspend fun search(query: String): String =
-        executeRequest("/api/search?query=${java.net.URLEncoder.encode(query, "UTF-8")}")
-
-    suspend fun markWatched(body: String): String =
-        executeRequest("/api/history", method = "POST", jsonBody = body)
-
-    /** 实时订阅「正在观看」；断线时指数退避重连。 */
-    fun nowWatchingStream(): Flow<String> = callbackFlow {
-        var delayMs = 1_000L
-        while (true) {
-            try {
-                val token = DucklogOAuth.currentAccessToken(context) ?: break
-                val request = Request.Builder()
-                    .url("https://${BuildConfig.DUCKLOG_API_DOMAIN}/api/now-watching/stream")
-                    .header("trakt-api-key", BuildConfig.DUCKLOG_CLIENT_ID)
-                    .header("trakt-api-version", "2")
-                    .header("Authorization", "Bearer $token")
-                    .header("Accept", "text/event-stream")
-                    .get()
-                    .build()
-                http.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) error("SSE ${response.code}")
-                    delayMs = 1_000L
-                    val reader = response.body?.byteStream()?.bufferedReader() ?: error("空 SSE 流")
-                    reader.forEachLine { line ->
-                        if (line.startsWith("data:")) {
-                            trySend(line.removePrefix("data:").trim())
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                delay(delayMs)
-                delayMs = (delayMs * 2).coerceAtMost(30_000L)
-            }
-        }
-        close()
+    suspend fun me(): String = executeRequest("/users/me?extended=full")
+    suspend fun stats(): String = executeRequest("/users/me/stats")
+    suspend fun playback(): String = executeRequest("/sync/playback?extended=full")
+    suspend fun history(page: Int = 1, limit: Int = 30): String =
+        executeRequest("/sync/history?page=$page&limit=$limit&extended=full")
+    suspend fun watchlist(): String = executeRequest("/sync/watchlist?extended=full")
+    suspend fun watchedShows(): String = executeRequest("/sync/watched/shows?extended=full")
+    suspend fun calendar(days: Int = 30): String {
+        val today = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+        return calendarFrom(today, days)
     }
-}
 
+    suspend fun calendarFrom(startDate: String, days: Int = 35): String =
+        executeRequest("/calendars/my/shows/$startDate/${days.coerceIn(1, 41)}?extended=full")
+
+    suspend fun lookupById(idType: String, id: String): String =
+        executeRequest("/search/$idType/$id?extended=full")
+
+    suspend fun addHistory(body: String): String =
+        executeRequest("/sync/history", method = "POST", jsonBody = body)
+
+    suspend fun addWatchlist(body: String): String =
+        executeRequest("/sync/watchlist", method = "POST", jsonBody = body)
+
+    suspend fun removeWatchlist(body: String): String =
+        executeRequest("/sync/watchlist/remove", method = "POST", jsonBody = body)
+}
