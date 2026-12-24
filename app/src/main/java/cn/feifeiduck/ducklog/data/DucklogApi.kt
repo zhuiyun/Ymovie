@@ -1,103 +1,113 @@
 package cn.feifeiduck.ducklog.data
 
-import android.content.Context
 import cn.feifeiduck.ducklog.BuildConfig
-import cn.feifeiduck.ducklog.auth.DucklogOAuth
-import kotlinx.coroutines.Dispatchers
+import cn.feifeiduck.ducklog.auth.OAuthClient
+import cn.feifeiduck.ducklog.auth.SessionEnded
+import cn.feifeiduck.ducklog.auth.SessionStore
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 
-/**
- * Ducklog API 客户端（OAuth Bearer + Trakt API v2 兼容协议）。
- * - 域名：https://ducklog-api.feifeiduck.cn
- * - 必填请求头：trakt-api-key / trakt-api-version: 2 / Authorization: Bearer
- * - 401 自动使用 refresh_token 刷新并重试一次；429 按 Retry-After 退避
- */
-class DucklogApi(private val context: Context) {
-    private val http = OkHttpClient()
+class DucklogApi(
+    private val session: SessionStore,
+    private val epoch: String,
+    private val http: OkHttpClient = networkClient,
+    private val oauth: OAuthClient = OAuthClient(http),
+) {
+    private data class Page(val code: Int, val body: String, val pages: Int?, val page: Int?, val wait: Long?)
 
-    private suspend fun executeRequest(
-        path: String,
-        method: String = "GET",
-        jsonBody: String? = null,
-    ): String = withContext(Dispatchers.IO) {
-        var accessToken = DucklogOAuth.currentAccessToken(context)
-            ?: error("未登录，请先完成网页授权")
-        var retriedRefresh = false
+    private suspend fun request(path: String, body: String? = null): Page {
+        val initial = session.credentials(epoch)
+        var refreshed = false
+        var throttled = 0
+        var waited = 0L
 
+        if (initial.expiresAt <= System.currentTimeMillis() && initial.refresh != null) {
+            session.renew(epoch, initial.access, oauth::refresh)
+            refreshed = true
+        }
         while (true) {
-            val builder = Request.Builder()
+            val current = session.credentials(epoch)
+            val access = current.access
+            val request = Request.Builder()
                 .url("https://${BuildConfig.DUCKLOG_API_DOMAIN}$path")
                 .header("trakt-api-key", BuildConfig.DUCKLOG_CLIENT_ID)
                 .header("trakt-api-version", "2")
-                .header("Authorization", "Bearer $accessToken")
-            when (method) {
-                "POST" -> builder.header("Content-Type", "application/json")
-                    .post((jsonBody ?: "{}").toRequestBody("application/json".toMediaType()))
-                "DELETE" -> builder.delete()
-                else -> builder.get()
+                .header("Authorization", "Bearer $access")
+                .apply { if (body != null) post(body.toRequestBody("application/json".toMediaType())) }
+                .build()
+            val result = http.newCall(request).read { response ->
+                Page(response.code, response.body.string(),
+                    response.header("X-Pagination-Page-Count")?.toIntOrNull(),
+                    response.header("X-Pagination-Page")?.toIntOrNull(),
+                    response.header("Retry-After")?.toLongOrNull())
             }
-
-            http.newCall(builder.build()).execute().use { response ->
-                when (response.code) {
-                    200, 201 -> return@withContext response.body.string()
-                    204 -> return@withContext ""
-                    401 -> {
-                        if (retriedRefresh) error("令牌刷新后仍返回 401，请重新登录")
-                        val refresh = DucklogOAuth.currentRefreshToken(context)
-                            ?: error("缺少 refresh_token，请重新授权")
-                        val fresh = DucklogOAuth.refresh(
-                            BuildConfig.DUCKLOG_AUTH_DOMAIN,
-                            BuildConfig.DUCKLOG_CLIENT_ID,
-                            refresh,
-                        )
-                        DucklogOAuth.saveTokens(context, fresh)
-                        accessToken = fresh.accessToken
-                        retriedRefresh = true
-                    }
-                    429 -> {
-                        val seconds = response.header("Retry-After")?.toLongOrNull() ?: 2L
-                        delay(seconds * 1000)
-                    }
-                    409 -> return@withContext "{}"
-                    else -> error("Ducklog API ${response.code}: ${response.body.string().take(160)}")
+            session.credentials(epoch)
+            when (result.code) {
+                200, 201, 204 -> return result
+                401 -> {
+                    if (refreshed) throw SessionEnded()
+                    session.renew(epoch, access, oauth::refresh)
+                    refreshed = true
                 }
+                429 -> {
+                    val seconds = (result.wait ?: 2L).coerceAtLeast(1)
+                    if (++throttled > 3 || seconds > 30 - waited) error("请求过于频繁，请稍后手动重试")
+                    waited += seconds
+                    delay(seconds * 1000L)
+                }
+                else -> error("Ducklog 请求失败 (${result.code})")
             }
         }
-        @Suppress("UNREACHABLE_CODE")
-        ""
     }
 
-    suspend fun me(): String = executeRequest("/users/me?extended=full")
-    suspend fun stats(): String = executeRequest("/users/me/stats")
-    suspend fun playback(): String = executeRequest("/sync/playback?extended=full")
-    suspend fun history(page: Int = 1, limit: Int = 30): String =
-        executeRequest("/sync/history?page=$page&limit=$limit&extended=full")
-    suspend fun watchlist(): String = executeRequest("/sync/watchlist?extended=full")
-    suspend fun watchedShows(): String = executeRequest("/sync/watched/shows?extended=full")
-    suspend fun calendar(days: Int = 30): String {
-        val today = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
-        return calendarFrom(today, days)
+    private suspend fun pages(path: String): JsonArray {
+        val items = mutableListOf<JsonElement>()
+        var index = 1
+        var pageCount: Int? = null
+        while (true) {
+            val result = request("$path?extended=full&page=$index&limit=100")
+            require(result.page == null || result.page == index) { "分页响应顺序异常" }
+            val page = Json.parseToJsonElement(result.body) as? JsonArray ?: error("列表响应格式错误")
+            check(result.pages == null || pageCount == null || pageCount == result.pages) {
+                "同步期间总页数发生变化，请重试"
+            }
+            pageCount = pageCount ?: result.pages
+            check(page.isNotEmpty() || (index == 1 && (pageCount ?: 1) <= 1)) {
+                "分页数据不完整，请重试"
+            }
+            items.addAll(page)
+            if (index >= (pageCount ?: 1)) break
+            index++
+        }
+        return JsonArray(items)
     }
 
-    suspend fun calendarFrom(startDate: String, days: Int = 35): String =
-        executeRequest("/calendars/my/shows/$startDate/${days.coerceIn(1, 41)}?extended=full")
+    suspend fun me() = request("/users/me?extended=full").body
+    suspend fun stats() = request("/users/me/stats").body
+    suspend fun playback() = request("/sync/playback?extended=full").body
+    suspend fun history() = pages("/sync/history")
+    suspend fun watchlist() = pages("/sync/watchlist")
+    suspend fun watchedShows() = request("/sync/watched/shows?extended=full").body
+    suspend fun calendarFrom(startDate: LocalDate, days: Int): String {
+        require(days in 1..41)
+        return request("/calendars/my/shows/$startDate/$days?extended=full").body
+    }
 
-    suspend fun lookupById(idType: String, id: String): String =
-        executeRequest("/search/$idType/$id?extended=full")
+    suspend fun lookupById(id: String): JsonArray {
+        require(id.matches(Regex("(tt)?[0-9]+")))
+        val type = if (id.startsWith("tt")) "imdb" else "tmdb"
+        return pages("/search/$type/$id")
+    }
 
-    suspend fun addHistory(body: String): String =
-        executeRequest("/sync/history", method = "POST", jsonBody = body)
-
-    suspend fun addWatchlist(body: String): String =
-        executeRequest("/sync/watchlist", method = "POST", jsonBody = body)
-
-    suspend fun removeWatchlist(body: String): String =
-        executeRequest("/sync/watchlist/remove", method = "POST", jsonBody = body)
+    suspend fun postHistory(body: String, remove: Boolean = false) =
+        request(if (remove) "/sync/history/remove" else "/sync/history", body).body
+    suspend fun postWatchlist(body: String, add: Boolean) =
+        request(if (add) "/sync/watchlist" else "/sync/watchlist/remove", body).body
 }

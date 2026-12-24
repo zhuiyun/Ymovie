@@ -1,0 +1,10 @@
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="datastore/ducklog_tokens.preferences_pb"/>
+        <exclude domain="file" path="datastore/ducklog_calendar.preferences_pb"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="datastore/ducklog_tokens.preferences_pb"/>
+        <exclude domain="file" path="datastore/ducklog_calendar.preferences_pb"/>
+    </device-transfer>
+</data-extraction-rules>

@@ -1,432 +1,246 @@
 package cn.feifeiduck.ducklog.data
 
-import android.content.Context
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
+import java.time.Instant
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
+import java.time.ZoneId
+import java.time.ZoneOffset
 import kotlin.math.roundToInt
 
-/**
- * 封装 Ducklog 真实 OAuth API（https://ducklog-api.feifeiduck.cn）
- * + 零登录多源中文译名与海报补全（Wikidata 批量中文 + Metahub 公开海报 CDN + IMDb CDN + Bangumi）。
- */
-class DucklogRepository(private val appContext: Context) {
-    private val api = DucklogApi(appContext)
-    private val json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        coerceInputValues = true
+internal fun JsonObject.str(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
+internal fun JsonObject.int(key: String) = (this[key] as? JsonPrimitive)?.intOrNull
+internal fun JsonObject.long(key: String) = (this[key] as? JsonPrimitive)?.longOrNull
+internal fun JsonObject.obj(key: String) = this[key] as? JsonObject
+internal fun JsonObject.list(key: String) = (this[key] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+internal fun JsonObject.double(key: String) = (this[key] as? JsonPrimitive)?.doubleOrNull
+
+internal typealias Update = (DucklogUiState) -> DucklogUiState
+internal data class Section(val name: String, val value: Result<Update>) {
+    fun apply(state: DucklogUiState): DucklogUiState = value.fold(
+        onSuccess = { update ->
+            update(state).copy(failures = state.failures - name,
+                syncedAt = state.syncedAt + (name to System.currentTimeMillis()))
+        },
+        onFailure = { error -> state.copy(failures = state.failures + (name to error.userMessage("同步失败"))) },
+    )
+}
+
+class DucklogRepository(private val api: DucklogApi) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /** Deliver each list independently. Failed sections never erase the last valid result. */
+    internal fun sections(): Flow<Section> = channelFlow {
+        fun <T> section(name: String, load: suspend () -> T, merge: (DucklogUiState, T) -> DucklogUiState) {
+            launch {
+                val result = withTimeoutOrNull(90_000) { attempt { load() } }
+                    ?: Result.failure(IllegalStateException("同步超时"))
+                send(Section(name, result.map { data -> { ui -> merge(ui, data) } }))
+            }
+        }
+        section("账号", { profile(api.me()) }) { ui, data -> ui.copy(user = data) }
+        section("统计", { stats(api.stats()) }) { ui, data -> ui.copy(stats = data) }
+        section("续播", { playback(json.parseToJsonElement(api.playback()).jsonArray) }) { ui, data ->
+            ui.copy(continueWatching = data.map { it.first }, nowWatching = data.firstOrNull()?.let { (item, fraction) ->
+                NowWatching(item.displayTitle, item.backdrop ?: item.poster, fraction)
+            })
+        }
+        section("历史", { history(api.history()) }) { ui, data -> ui.copy(recentHistory = data) }
+        section("片单", { mediaList(api.watchlist()) }) { ui, data -> ui.copy(watchlist = data) }
+        section("已看", { watched(json.parseToJsonElement(api.watchedShows()).jsonArray) }) { ui, data ->
+            ui.copy(progress = data.first, watchedEpisodeKeys = data.second)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun profile(raw: String): UserProfile {
+        val o = json.parseToJsonElement(raw).jsonObject
+        val user = o.str("username")?.takeIf { it.isNotBlank() } ?: error("无效账号信息")
+        return UserProfile(username = user, name = o.str("name")?.takeIf { it.isNotBlank() } ?: user,
+            plan = if (o.str("vip") == "true") "Pro" else "Free",
+            avatar = o.obj("images")?.obj("avatar")?.str("full"))
     }
 
-    private data class RawMedia(
-        val item: MediaItem,
-        val imdbId: String?,
-        val progress: Double = 0.0,
-        val epTag: String? = null,
-    )
+    private fun stats(raw: String): Stats {
+        val o = json.parseToJsonElement(raw).jsonObject
+        val m = o.obj("movies")
+        val minutes = (m?.int("minutes") ?: 0) + (o.obj("episodes")?.int("minutes") ?: 0)
+        return Stats(m?.int("watched") ?: m?.int("plays") ?: 0, (minutes / 6.0).roundToInt() / 10.0,
+            o.obj("shows")?.int("watched") ?: 0)
+    }
 
-    private data class RawHistory(
-        val entry: HistoryEntry,
-        val imdbId: String?,
-        val baseTitle: String,
-    )
-
-    private data class RawShowProgress(
-        val progress: ProgressItem,
-        val tmdbId: Long,
-        val imdbId: String?,
-    )
-
-    private data class RawCalendarEp(
-        val ep: CalendarEpisode,
-        val imdbId: String?,
-    )
-
-    suspend fun loadAll(): DucklogUiState = coroutineScope {
-        val meDef = async { runCatching { api.me() } }
-        val statsDef = async { runCatching { api.stats() } }
-        val playbackDef = async { runCatching { api.playback() } }
-        val historyDef = async { runCatching { api.history(page = 1, limit = 30) } }
-        val watchlistDef = async { runCatching { api.watchlist() } }
-        val watchedShowsDef = async { runCatching { api.watchedShows() } }
-        val calendarDef = async {
-            runCatching {
-                val start = LocalDate.now().minusDays(7).format(DateTimeFormatter.ISO_LOCAL_DATE)
-                api.calendarFrom(start, 35)
-            }
+    private fun media(row: JsonObject): MediaItem? {
+        val kind = when (row.str("type")) {
+            "episode", "show" -> "show"
+            "movie" -> "movie"
+            null -> if (row.obj("movie") != null) "movie" else "show"
+            else -> return null
         }
-
-        val user = parseUser(meDef.await().getOrThrow())
-        val stats = statsDef.await().getOrNull()?.let(::parseStats) ?: Stats()
-        val rawPlayback = playbackDef.await().getOrNull()?.let(::parsePlayback) ?: emptyList()
-        val rawHistory = historyDef.await().getOrNull()?.let(::parseHistory) ?: emptyList()
-        val rawWatchlist = watchlistDef.await().getOrNull()?.let(::parseWatchlist) ?: emptyList()
-        val rawWatchedShows = watchedShowsDef.await().getOrNull()?.let(::parseWatchedShows) ?: emptyList()
-        val rawCalendar = calendarDef.await().getOrNull()?.let(::parseCalendarEpisodes) ?: emptyList()
-
-        // 收集所有 (type, tmdbId, imdbId, fallbackTitle)，通过 Wikidata + Metahub + Bangumi 一次性补全中文名与海报
-        val lookupKeys = buildList {
-            rawPlayback.forEach { add(MediaLookupKey(it.item.type, it.item.id, it.imdbId, it.item.title)) }
-            rawHistory.forEach { add(MediaLookupKey(it.entry.type, it.entry.id, it.imdbId, it.baseTitle)) }
-            rawWatchlist.forEach { add(MediaLookupKey(it.item.type, it.item.id, it.imdbId, it.item.title)) }
-            rawCalendar.forEach { if (it.ep.showTmdbId > 0L) add(MediaLookupKey("show", it.ep.showTmdbId, it.imdbId, it.ep.showTitle)) }
-            rawWatchedShows.forEach { if (it.tmdbId > 0L) add(MediaLookupKey("show", it.tmdbId, it.imdbId, it.progress.title)) }
+        val item = row.obj(kind) ?: return null
+        val title = item.str("title") ?: return null
+        val ids = item.obj("ids")
+        // Ducklog's trakt field is an alias for TMDB. Never use row IDs or hashes as media IDs.
+        val id = ids?.long("tmdb")?.takeIf { it > 0 } ?: ids?.long("trakt")?.takeIf { it > 0 } ?: 0L
+        val imdb = ids?.str("imdb")?.takeIf { it.matches(Regex("tt[0-9]+")) }
+        val source = when {
+            id > 0 -> MediaSource.TMDB
+            imdb != null -> MediaSource.IMDB
+            else -> MediaSource.UNKNOWN
         }
-        val metaMap = TmdbLocalizer.fetchBatchKeys(appContext, lookupKeys)
-
-        fun localizeMedia(raw: RawMedia): MediaItem {
-            val item = raw.item
-            val meta = metaMap[TmdbLocalizer.cacheKey(item.type, item.id)]
-            val zhTitle = meta?.title?.takeIf { it.isNotBlank() }
-            return item.copy(
-                title = zhTitle ?: item.title,
-                originalTitle = if (zhTitle != null && zhTitle != item.title) item.title else item.originalTitle,
-                poster = meta?.poster ?: item.poster ?: TmdbLocalizer.metahubPoster(raw.imdbId),
-                backdrop = meta?.backdrop ?: item.backdrop ?: TmdbLocalizer.metahubBackdrop(raw.imdbId),
-                overview = meta?.overview ?: item.overview,
-            )
-        }
-
-        val playbackItems = rawPlayback.map { raw ->
-            val loc = localizeMedia(raw)
-            val display = if (raw.epTag != null) loc.copy(title = "${loc.title} · ${raw.epTag}") else loc
-            Triple(display, raw.progress, loc)
-        }
-
-        val history = rawHistory.map { raw ->
-            val h = raw.entry
-            val meta = metaMap[TmdbLocalizer.cacheKey(h.type, h.id)]
-            val epSuffix = h.title.substringAfter(" · ", missingDelimiterValue = "")
-            val baseZh = meta?.title?.takeIf { it.isNotBlank() }
-            val fullTitle = when {
-                baseZh != null && epSuffix.isNotEmpty() -> "$baseZh · $epSuffix"
-                baseZh != null -> baseZh
-                else -> h.title
-            }
-            h.copy(
-                title = fullTitle,
-                poster = meta?.poster ?: h.poster ?: TmdbLocalizer.metahubPoster(raw.imdbId),
-            )
-        }
-
-        val watchlist = rawWatchlist.map(::localizeMedia)
-
-        val watchedShows = rawWatchedShows.map { raw ->
-            val meta = metaMap[TmdbLocalizer.cacheKey("show", raw.tmdbId)]
-            raw.progress.copy(
-                title = meta?.title ?: raw.progress.title,
-                poster = meta?.poster ?: raw.progress.poster ?: TmdbLocalizer.metahubPoster(raw.imdbId),
-            )
-        }
-
-        val calendarEpisodes = rawCalendar.map { raw ->
-            val meta = metaMap[TmdbLocalizer.cacheKey("show", raw.ep.showTmdbId)]
-            raw.ep.copy(
-                showTitle = meta?.title ?: raw.ep.showTitle,
-                poster = meta?.poster ?: raw.ep.poster ?: TmdbLocalizer.metahubPoster(raw.imdbId),
-            )
-        }
-
-        val nowWatching = playbackItems.firstOrNull()?.let { (display, prog, base) ->
-            NowWatching(
-                title = display.title,
-                poster = base.backdrop ?: base.poster,
-                progress = (prog / 100.0).coerceIn(0.0, 1.0),
-                deviceName = "续播同步",
-            )
-        }
-
-        val continueList = playbackItems.map { it.third }.distinctBy { it.id }.ifEmpty {
-            history.distinctBy { it.id }.take(12).map { h ->
-                val meta = metaMap[TmdbLocalizer.cacheKey(h.type, h.id)]
-                MediaItem(
-                    id = h.id,
-                    title = h.title.substringBefore(" · "),
-                    year = h.watchedAt?.take(4)?.toIntOrNull(),
-                    poster = meta?.poster ?: h.poster,
-                    backdrop = meta?.backdrop,
-                    score = h.rating,
-                    type = h.type,
-                    overview = meta?.overview,
-                )
-            }
-        }
-
-        val libraryPool = (continueList + watchlist).distinctBy { it.id }
-
-        DucklogUiState(
-            isDemoMode = false,
-            isLoading = false,
-            isSseConnected = true,
-            user = user,
-            nowWatching = nowWatching,
-            stats = stats,
-            continueWatching = continueList,
-            recentHistory = history,
-            progress = watchedShows,
-            watchlist = watchlist,
-            watchlistIds = watchlist.map { it.id }.toSet(),
-            searchResults = libraryPool,
-            isSearching = false,
-            lastSyncLabel = "已同步",
-            apiCalendarEpisodes = calendarEpisodes,
+        val ep = row.obj("episode")
+        val season = ep?.int("season")
+        val number = ep?.int("number")
+        if ((ep != null || row.str("type") == "episode") &&
+            (season == null || season < 0 || number == null || number <= 0)) return null
+        return MediaItem(
+            id, title, item.str("original_title"), item.int("year"), TmdbLocalizer.metahubPoster(imdb),
+            TmdbLocalizer.metahubBackdrop(imdb), item.double("rating")?.let { (it * 10).roundToInt() / 10.0 },
+            kind, item.str("overview"), source, imdb, season, number,
         )
     }
 
-    suspend fun search(query: String, current: DucklogUiState): List<MediaItem> {
-        val trimmed = query.trim()
-        val library = (current.continueWatching + current.watchlist + current.recentHistory.map {
-            MediaItem(
-                id = it.id,
-                title = it.title.substringBefore(" · "),
-                poster = it.poster,
-                score = it.rating,
-                type = it.type,
-            )
-        }).distinctBy { it.id }
+    private fun mediaList(rows: JsonArray) =
+        rows.mapNotNull { media(it.jsonObject) }.distinctBy { it.key }
 
-        if (trimmed.isEmpty()) return library
+    private fun playback(rows: JsonArray): List<Pair<MediaItem, Double>> = rows.mapNotNull {
+        val row = it.jsonObject
+        val item = media(row) ?: return@mapNotNull null
+        item to ((row.double("progress") ?: 0.0) / 100.0).coerceIn(0.0, 1.0)
+    }.distinctBy { it.first.playbackKey }
 
-        val localHits = library.filter {
-            it.title.contains(trimmed, ignoreCase = true) ||
-                (it.originalTitle?.contains(trimmed, ignoreCase = true) == true)
+    private fun history(rows: JsonArray) = rows.mapNotNull {
+        val row = it.jsonObject
+        val item = media(row) ?: return@mapNotNull null
+        val date = row.str("watched_at")?.let { stamp ->
+            attempt { Instant.parse(stamp).atZone(ZoneId.systemDefault()).toLocalDate().toString() }.getOrNull()
         }
-
-        val remoteHits = when {
-            !current.isDemoMode && trimmed.matches(Regex("^tt\\d+$")) ->
-                runCatching { api.lookupById("imdb", trimmed) }.getOrNull()?.let(::parseSearchLookup).orEmpty()
-            !current.isDemoMode && trimmed.matches(Regex("^\\d+$")) ->
-                runCatching { api.lookupById("tmdb", trimmed) }.getOrNull()?.let(::parseSearchLookup).orEmpty()
-            trimmed.length >= 2 ->
-                TmdbLocalizer.searchOnlineZh(trimmed)
-            else -> emptyList()
-        }
-
-        return (localHits + remoteHits).distinctBy { it.id }
+        HistoryEntry(item.id, item.displayTitle, item.poster, date, item.score, item.type,
+            row.long("id")?.takeIf { n -> n > 0 }, item)
     }
 
-    suspend fun markWatched(item: MediaItem) {
-        val idJson = """{"ids":{"tmdb":${item.id},"trakt":${item.id}}}"""
-        val body = if (item.type == "show" || item.type == "episode") {
-            """{"shows":[$idJson]}"""
-        } else {
-            """{"movies":[$idJson]}"""
+    internal fun watched(rows: JsonArray): Pair<List<ProgressItem>, Set<String>> {
+        val keys = mutableSetOf<String>()
+        val progress = rows.mapNotNull {
+            val row = it.jsonObject
+            val item = media(row)?.takeIf { m -> m.verified && m.type == "show" } ?: return@mapNotNull null
+            val episodes = row.list("seasons").flatMap { season ->
+                val s = season.int("number")?.takeIf { n -> n >= 0 } ?: return@flatMap emptyList()
+                season.list("episodes").mapNotNull episode@{ ep ->
+                    val number = ep.int("number")?.takeIf { n -> n > 0 } ?: return@episode null
+                    if (ep.int("plays") == 0) return@episode null
+                    keys += episodeKey(item.id, s, number)
+                    s to number
+                }
+            }.distinct()
+            val last = episodes.maxWithOrNull(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
+                ?: return@mapNotNull null
+            val total = row.obj("show")?.int("aired_episodes") ?: 0
+            val count = episodes.count { it.first != 0 }
+            ProgressItem(item.title, item.poster, last.first, last.second, total,
+                if (total > 0) (count * 100 / total).coerceIn(0, 100) else 0, item.id, item.imdb)
         }
-        api.addHistory(body)
+        return progress to keys
     }
 
-    suspend fun markEpisodeWatched(ep: CalendarEpisode) {
-        if (ep.showTmdbId <= 0L || ep.season <= 0 || ep.episode <= 0) return
-        val body = """{"shows":[{"ids":{"tmdb":${ep.showTmdbId},"trakt":${ep.showTmdbId}},"seasons":[{"number":${ep.season},"episodes":[{"number":${ep.episode}}]}]}]}"""
-        api.addHistory(body)
+    suspend fun calendar(start: LocalDate, zone: ZoneId = ZoneId.systemDefault()): List<CalendarEpisode> =
+        withContext(Dispatchers.IO) {
+            val end = start.plusDays(35)
+            val utcStart = start.atStartOfDay(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDate()
+            val response = api.calendarFrom(utcStart, 37)
+            json.parseToJsonElement(response).jsonArray.mapNotNull {
+                val row = it.jsonObject
+                val item = media(row) ?: return@mapNotNull null
+                val s = item.season ?: return@mapNotNull null
+                val n = item.episode ?: return@mapNotNull null
+                val aired = row.str("first_aired") ?: return@mapNotNull null
+                val date = if (aired.length == 10) LocalDate.parse(aired)
+                    else Instant.parse(aired).atZone(zone).toLocalDate()
+                if (date < start || date >= end) return@mapNotNull null
+                val key = if (item.verified) episodeKey(item.id, s, n) else "local:${item.key}:$s:$n"
+                CalendarEpisode(key, date.toString(), item.title, episodeCode(s, n),
+                    row.obj("episode")?.str("title").orEmpty(), item.poster, item.id, s, n,
+                    imdb = item.imdb, originalTitle = item.title)
+            }.distinctBy { it.key }
+        }
+
+    suspend fun lookup(id: String): List<MediaItem> = withContext(Dispatchers.IO) {
+        mediaList(api.lookupById(id)).filter {
+            it.verified && if (id.startsWith("tt")) it.imdb == null || it.imdb == id else it.id == id.toLongOrNull()
+        }
+    }
+
+    private fun validate(raw: String, key: String, kind: String, allowExisting: Boolean = false) {
+        val result = json.parseToJsonElement(raw).jsonObject
+        val missed = result.obj("not_found")?.values?.any {
+            it !is JsonArray || it.isNotEmpty()
+        } == true
+        val accepted = (result.obj(key)?.int(kind) ?: 0) > 0 ||
+            (allowExisting && (result.obj("existing")?.int(kind) ?: 0) > 0)
+        check(!missed && accepted) { "服务器未确认操作，请刷新后核对" }
+    }
+
+    suspend fun markWatched(item: MediaItem, confirmWholeShow: Boolean = false) {
+        val movie = item.type == "movie"
+        require(movie || item.isEpisode || confirmWholeShow) { "请确认标记全部已播单集" }
+        val body = writeBody(item, includeEpisode = true)
+        validate(api.postHistory(body), "added", if (movie) "movies" else "episodes")
+    }
+
+    suspend fun removeEpisode(ep: CalendarEpisode, history: List<HistoryEntry>) {
+        require(ep.canSync)
+        val match = history.firstOrNull {
+            val media = it.media
+            media != null && media.verified && media.type == "show" && media.id == ep.showTmdbId &&
+                media.season == ep.season && media.episode == ep.episode
+        }
+        val id = match?.recordId ?: error("未找到对应的观看记录，请刷新历史后重试")
+        val body = buildJsonObject { putJsonArray("ids") { add(id) } }.toString()
+        validate(api.postHistory(body, remove = true), "deleted", "episodes")
     }
 
     suspend fun setWatchlist(item: MediaItem, add: Boolean) {
-        val idJson = """{"ids":{"tmdb":${item.id},"trakt":${item.id}}}"""
-        val body = if (item.type == "show" || item.type == "episode") {
-            """{"shows":[$idJson]}"""
-        } else {
-            """{"movies":[$idJson]}"""
-        }
-        if (add) api.addWatchlist(body) else api.removeWatchlist(body)
+        val body = writeBody(item, includeEpisode = false)
+        validate(api.postWatchlist(body, add), if (add) "added" else "deleted",
+            if (item.type == "movie") "movies" else "shows", allowExisting = add)
     }
 
-    private fun parseUser(raw: String): UserProfile {
-        val obj = json.parseToJsonElement(raw).jsonObject
-        val avatar = (obj["images"] as? JsonObject)
-            ?.get("avatar")?.let { it as? JsonObject }
-            ?.str("full")
-        val isVip = obj["vip"]?.jsonPrimitive?.booleanOrNull == true
-        return UserProfile(
-            username = obj.str("username") ?: "ducklog",
-            name = obj.str("name")?.takeIf { it.isNotBlank() } ?: obj.str("username"),
-            plan = if (isVip) "Pro" else "Free",
-            avatar = avatar,
-            deviceCount = null,
-        )
-    }
-
-    private fun parseStats(raw: String): Stats {
-        val obj = json.parseToJsonElement(raw).jsonObject
-        val moviesObj = obj["movies"] as? JsonObject
-        val showsObj = obj["shows"] as? JsonObject
-        val episodesObj = obj["episodes"] as? JsonObject
-        val moviesWatched = moviesObj?.int("watched") ?: moviesObj?.int("plays") ?: 0
-        val totalMinutes = (moviesObj?.int("minutes") ?: 0) + (episodesObj?.int("minutes") ?: 0)
-        val hours = ((totalMinutes / 60.0) * 10.0).roundToInt() / 10.0
-        val showsWatched = showsObj?.int("watched") ?: 0
-        return Stats(movies = moviesWatched, hours = hours, streak = showsWatched)
-    }
-
-    private fun parsePlayback(raw: String): List<RawMedia> {
-        val arr = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val type = obj.str("type") ?: "movie"
-            val progress = obj.dbl("progress") ?: 0.0
-            val media = when (type) {
-                "episode" -> (obj["show"] as? JsonObject) ?: (obj["episode"] as? JsonObject)
-                else -> (obj["movie"] as? JsonObject) ?: (obj["show"] as? JsonObject)
-            } ?: return@mapNotNull null
-            val ep = obj["episode"] as? JsonObject
-            val imdb = extractImdbId(media)
-            val baseItem = parseMediaObject(media, if (type == "episode") "show" else type, imdb) ?: return@mapNotNull null
-            val epTag = ep?.let {
-                val s = it.int("season") ?: 0
-                val n = it.int("number") ?: 0
-                "S${s.toString().padStart(2, '0')}E${n.toString().padStart(2, '0')}"
+    private fun writeBody(item: MediaItem, includeEpisode: Boolean): String {
+        require(item.verified) { "请先核实 TMDB 编号" }
+        require((item.season == null && item.episode == null) ||
+            (item.isEpisode && item.season!! >= 0 && item.episode!! > 0)) { "缺少有效季集号" }
+        return buildJsonObject {
+            putJsonArray(if (item.type == "movie") "movies" else "shows") {
+                addJsonObject {
+                    putJsonObject("ids") { put("tmdb", item.id) }
+                    if (includeEpisode && item.isEpisode) {
+                        putJsonArray("seasons") {
+                            addJsonObject {
+                                put("number", item.season!!)
+                                putJsonArray("episodes") { addJsonObject { put("number", item.episode!!) } }
+                            }
+                        }
+                    }
+                }
             }
-            RawMedia(baseItem, imdb, progress, epTag)
-        }
+        }.toString()
     }
+}
 
-    private fun parseHistory(raw: String): List<RawHistory> {
-        val arr = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val type = obj.str("type") ?: "movie"
-            val media = when (type) {
-                "episode" -> (obj["show"] as? JsonObject) ?: (obj["episode"] as? JsonObject)
-                else -> (obj["movie"] as? JsonObject) ?: (obj["show"] as? JsonObject)
-            } ?: return@mapNotNull null
-            val ep = obj["episode"] as? JsonObject
-            val baseTitle = media.str("title") ?: return@mapNotNull null
-            val imdb = extractImdbId(media)
-            val title = if (ep != null) {
-                val s = ep.int("season") ?: 0
-                val n = ep.int("number") ?: 0
-                "$baseTitle · S${s.toString().padStart(2, '0')}E${n.toString().padStart(2, '0')}"
-            } else baseTitle
-            val entry = HistoryEntry(
-                id = extractMediaId(media) ?: obj.lng("id") ?: title.hashCode().toLong(),
-                title = title,
-                poster = TmdbLocalizer.metahubPoster(imdb),
-                watchedAt = obj.str("watched_at"),
-                rating = media.dbl("rating")?.let { (it * 10.0).roundToInt() / 10.0 },
-                type = if (type == "episode") "show" else type,
-            )
-            RawHistory(entry, imdb, baseTitle)
-        }
-    }
-
-    private fun parseWatchlist(raw: String): List<RawMedia> {
-        val arr = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val type = obj.str("type") ?: "movie"
-            val media = (obj["movie"] as? JsonObject) ?: (obj["show"] as? JsonObject) ?: return@mapNotNull null
-            val imdb = extractImdbId(media)
-            val item = parseMediaObject(media, type, imdb) ?: return@mapNotNull null
-            RawMedia(item, imdb)
-        }
-    }
-
-    private fun parseCalendarEpisodes(raw: String): List<RawCalendarEp> {
-        val arr = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val show = obj["show"] as? JsonObject ?: return@mapNotNull null
-            val ep = obj["episode"] as? JsonObject ?: return@mapNotNull null
-            val title = show.str("title") ?: return@mapNotNull null
-            val date = obj.str("first_aired")?.take(10) ?: return@mapNotNull null
-            val s = ep.int("season") ?: 1
-            val n = ep.int("number") ?: 1
-            val code = "S${s.toString().padStart(2, '0')}E${n.toString().padStart(2, '0')}"
-            val tmdbId = extractMediaId(show) ?: 0L
-            val imdb = extractImdbId(show)
-            val calEp = CalendarEpisode(
-                key = "$tmdbId:$code:$date",
-                date = date,
-                showTitle = title,
-                episodeCode = code,
-                episodeTitle = ep.str("title").orEmpty(),
-                poster = TmdbLocalizer.metahubPoster(imdb),
-                showTmdbId = tmdbId,
-                season = s,
-                episode = n,
-            )
-            RawCalendarEp(calEp, imdb)
-        }
-    }
-
-    private fun parseWatchedShows(raw: String): List<RawShowProgress> {
-        val arr = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val show = obj["show"] as? JsonObject ?: return@mapNotNull null
-            val title = show.str("title") ?: return@mapNotNull null
-            val tmdbId = extractMediaId(show) ?: 0L
-            val imdb = extractImdbId(show)
-            val seasons = obj["seasons"] as? JsonArray ?: JsonArray(emptyList())
-            val lastSeason = seasons.lastOrNull() as? JsonObject
-            val seasonNum = lastSeason?.int("number") ?: 1
-            val eps = (lastSeason?.get("episodes") as? JsonArray)?.size ?: 0
-            val totalAired = show.int("aired_episodes") ?: eps.coerceAtLeast(1)
-            val totalPlays = obj.int("plays") ?: eps
-            val pct = if (totalAired > 0) ((totalPlays * 100) / totalAired).coerceIn(0, 100) else 100
-            RawShowProgress(
-                progress = ProgressItem(
-                    title = title,
-                    poster = TmdbLocalizer.metahubPoster(imdb),
-                    season = seasonNum,
-                    episode = eps,
-                    episodeCount = totalAired,
-                    percent = pct,
-                ),
-                tmdbId = tmdbId,
-                imdbId = imdb,
-            )
-        }
-    }
-
-    private fun parseSearchLookup(raw: String): List<MediaItem> {
-        val arr = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val type = obj.str("type") ?: "movie"
-            val media = (obj["movie"] as? JsonObject) ?: (obj["show"] as? JsonObject) ?: return@mapNotNull null
-            parseMediaObject(media, type, extractImdbId(media))
-        }
-    }
-
-    private fun parseMediaObject(media: JsonObject, type: String, imdbId: String?): MediaItem? {
-        val title = media.str("title") ?: return null
-        return MediaItem(
-            id = extractMediaId(media) ?: title.hashCode().toLong(),
-            title = title,
-            originalTitle = media.str("original_title"),
-            year = media.int("year"),
-            poster = TmdbLocalizer.metahubPoster(imdbId),
-            backdrop = TmdbLocalizer.metahubBackdrop(imdbId),
-            score = media.dbl("rating")?.let { (it * 10.0).roundToInt() / 10.0 },
-            type = type,
-            overview = media.str("overview"),
-        )
-    }
-
-    private fun extractMediaId(media: JsonObject): Long? {
-        val ids = media["ids"] as? JsonObject
-        return ids?.lng("tmdb") ?: ids?.lng("trakt") ?: media.lng("id")
-    }
-
-    private fun extractImdbId(media: JsonObject): String? {
-        val ids = media["ids"] as? JsonObject
-        return ids?.str("imdb")?.takeIf { it.startsWith("tt") }
-    }
-
-    private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
-    private fun JsonObject.int(key: String): Int? = this[key]?.jsonPrimitive?.intOrNull
-    private fun JsonObject.lng(key: String): Long? = this[key]?.jsonPrimitive?.longOrNull
-    private fun JsonObject.dbl(key: String): Double? = this[key]?.jsonPrimitive?.doubleOrNull
+internal fun localSearch(
+    query: String,
+    ui: DucklogUiState,
+    translated: Map<String, LocalizedMeta> = emptyMap(),
+): List<MediaItem> {
+    val pool = ui.continueWatching.asSequence() + ui.watchlist.asSequence() +
+        ui.recentHistory.asSequence().mapNotNull { it.media }
+    return pool.filter {
+        query.isEmpty() || it.displayTitle.contains(query, ignoreCase = true) ||
+            it.originalTitle?.contains(query, true) == true ||
+            (it.verified && translated[TmdbLocalizer.cacheKey(it.type, it.id)]?.title?.contains(query, true) == true)
+    }.distinctBy { it.key }.toList()
 }

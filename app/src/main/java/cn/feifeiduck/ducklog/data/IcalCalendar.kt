@@ -7,14 +7,33 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.first
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import java.time.*
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 
 val Context.calendarDataStore: DataStore<Preferences> by preferencesDataStore("ducklog_calendar")
 
-private val KEY_ICAL_URL = stringPreferencesKey("ical_url")
+class CalendarPreferences(private val store: DataStore<Preferences>, account: String) {
+    private val urlKey = stringPreferencesKey("ical_url:$account")
+    private val flagsKey = stringSetPreferencesKey("ical_checked:$account")
+    suspend fun getUrl() = store.data.first()[urlKey]?.takeIf { it.isNotBlank() } ?: DEFAULT_ICAL_URL
+    suspend fun checked(): Set<String> = store.data.first()[flagsKey].orEmpty()
+    suspend fun saveUrl(url: String) {
+        store.edit {
+            if (it[urlKey] != url) it.remove(flagsKey)
+            it[urlKey] = url
+        }
+    }
+    suspend fun setChecked(key: String, checked: Boolean) {
+        store.edit {
+            val current = it[flagsKey].orEmpty()
+            it[flagsKey] = if (checked) current + key else current - key
+        }
+    }
+}
 
 const val DEFAULT_ICAL_URL =
     "https://ducklog-api.feifeiduck.cn/calendars/ical/1zzJjMnEAFcpmD2fRRYgMX6Qs66aFcilc06uIfiYbFY.ics?lang=zh-CN"
@@ -27,31 +46,20 @@ data class CalendarEvent(
 )
 
 object IcalCalendarStore {
-    private val http = OkHttpClient()
-
-    suspend fun getUrl(context: Context): String =
-        context.calendarDataStore.data.firstOrNull()?.get(KEY_ICAL_URL)
-            ?.takeIf { it.isNotBlank() }
-            ?: DEFAULT_ICAL_URL
-
-    suspend fun saveUrl(context: Context, url: String) {
-        context.calendarDataStore.edit { prefs ->
-            prefs[KEY_ICAL_URL] = url.trim()
-        }
-    }
+    private val http = networkClient.newBuilder().followRedirects(true).build()
 
     suspend fun fetchEvents(url: String): List<CalendarEvent> = withContext(Dispatchers.IO) {
         val cleanUrl = url.trim().replaceFirst("^webcal://".toRegex(RegexOption.IGNORE_CASE), "https://")
         if (cleanUrl.isBlank()) return@withContext emptyList()
         val request = Request.Builder().url(cleanUrl).get().build()
-        http.newCall(request).execute().use { response ->
+        http.newCall(request).read { response ->
             if (!response.isSuccessful) error("日历订阅拉取失败 (${response.code})")
             parseIcs(response.body.string())
         }
     }
 
     /** RFC 5545 轻量解析：支持折行展开、DTSTART 日期格式化与转义字符还原。 */
-    fun parseIcs(raw: String): List<CalendarEvent> {
+    fun parseIcs(raw: String, zone: ZoneId = ZoneId.systemDefault()): List<CalendarEvent> {
         val unfolded = raw
             .replace("\r\n ", "")
             .replace("\r\n\t", "")
@@ -89,11 +97,12 @@ object IcalCalendarStore {
                 inEvent -> {
                     val colon = line.indexOf(':')
                     if (colon <= 0) continue
-                    val key = line.substring(0, colon).substringBefore(';').uppercase()
+                    val field = line.substring(0, colon)
+                    val key = field.substringBefore(';').uppercase()
                     val value = line.substring(colon + 1)
                     when (key) {
                         "UID" -> uid = value.trim()
-                        "DTSTART" -> date = formatIcsDate(value.trim())
+                        "DTSTART" -> date = formatIcsDate(value.trim(), field, zone)
                         "SUMMARY" -> summary = value
                         "DESCRIPTION" -> description = value
                     }
@@ -103,13 +112,21 @@ object IcalCalendarStore {
         return events.sortedWith(compareBy<CalendarEvent> { it.date }.thenBy { it.summary })
     }
 
-    private fun formatIcsDate(raw: String): String {
-        val digits = raw.take(8)
-        return if (digits.length == 8 && digits.all(Char::isDigit)) {
-            "${digits.substring(0, 4)}-${digits.substring(4, 6)}-${digits.substring(6, 8)}"
-        } else {
-            raw.take(10)
-        }
+    private fun formatIcsDate(raw: String, field: String, zone: ZoneId): String {
+        if (raw.length == 8) return attempt {
+            LocalDate.parse(raw, DateTimeFormatter.BASIC_ISO_DATE).toString()
+        }.getOrDefault("未知日期")
+        return attempt {
+            val tz = field.split(';').firstOrNull { it.startsWith("TZID=", true) }
+                ?.substringAfter('=')?.trim('"')
+            val source = when {
+                raw.endsWith("Z") -> ZoneOffset.UTC
+                tz != null -> ZoneId.of(tz)
+                else -> zone
+            }
+            val stamp = LocalDateTime.parse(raw.removeSuffix("Z"), DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmm[ss]"))
+            stamp.atZone(source).withZoneSameInstant(zone).toLocalDate().toString()
+        }.getOrDefault("未知日期")
     }
 
     private fun unescapeIcs(s: String): String = s

@@ -119,6 +119,6 @@ suspend fun DataStore<Preferences>.accentId(): AccentId =
 
 /** 提供 LocalAccent 的便捷封装。 */
 @Composable
-fun provideAccent(colors: AccentColors, content: @Composable () -> Unit) {
+fun ProvideAccent(colors: AccentColors, content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalAccent provides colors, content = content)
 }

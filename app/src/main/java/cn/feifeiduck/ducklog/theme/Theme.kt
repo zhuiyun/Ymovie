@@ -39,9 +39,9 @@ object DucklogTokens {
     val ScreenMid = Color(0xFFFBF0E6)
     val ScreenBottom = Color(0xFFFFF3EE)
     val Ink = Color(0xFF2B2016)
-    val Muted = Color(0x992E2E20)
-    val Faint = Color(0x663E2E20)
-    val Error = Color(0xFFC2410C)
+    val Muted = Color(0xFF625951)
+    val Faint = Color(0xFF746960)
+    val Error = Color(0xFFAC3610)
     val Live = Color(0xFF0D8A60)
     val LiveDot = Color(0xFF22C58B)
     val White = Color(0xFFFFFFFF)
@@ -68,8 +68,8 @@ object DucklogTokens {
 
 @Composable
 fun ducklogColorScheme(accent: AccentColors): ColorScheme = lightColorScheme(
-    primary = accent.a3,
-    onPrimary = accent.dark,
+    primary = accent.deep,
+    onPrimary = Color.White,
     primaryContainer = accent.a1,
     onPrimaryContainer = accent.dark,
     secondary = accent.deep,
@@ -110,7 +110,7 @@ fun DucklogTheme(
 ) {
     val target = AccentPalette.getValue(accentId)
     val animated = animateAccentColors(target)
-    provideAccent(animated) {
+    ProvideAccent(animated) {
         MaterialTheme(
             colorScheme = ducklogColorScheme(animated),
             typography = DucklogTokens.Typography,
@@ -149,7 +149,7 @@ fun Modifier.glassSurface(
             shape = RoundedCornerShape(corner)
             ambientShadowColor = DucklogTokens.GlassShadow
             spotShadowColor = DucklogTokens.GlassShadow
-            shadowElevation = if (elevated) 14.dp.toPx() else 8.dp.toPx()
+            shadowElevation = if (elevated) 10.dp.toPx() else 3.dp.toPx()
         }
         .drawBehind {
             val w = size.width
@@ -192,8 +192,8 @@ fun Modifier.glassSurface(
 /** 真实背景模糊层：在 API 31+ 对传入的背景内容应用 RenderEffect 模糊。 */
 @Composable
 fun GlassLayer(
-    radius: Dp = 28.dp,
     modifier: Modifier = Modifier,
+    radius: Dp = 28.dp,
     background: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {

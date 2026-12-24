@@ -1,8 +1,44 @@
+import java.security.KeyStore
+import java.security.cert.X509Certificate
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+fun signingValue(name: String) =
+    providers.gradleProperty(name).orElse(providers.environmentVariable(name)).orNull?.takeIf { it.isNotBlank() }
+
+val releasePath = signingValue("YMOVIE_KEYSTORE")
+val releaseAlias = signingValue("YMOVIE_KEY_ALIAS")
+val releaseStorePassword = signingValue("YMOVIE_STORE_PASSWORD")
+val releaseKeyPassword = signingValue("YMOVIE_KEY_PASSWORD")
+val releaseFile = releasePath?.let { rootProject.file(it) }
+
+val verifyReleaseKey = tasks.register("verifyReleaseKey") {
+    val path = releaseFile
+    val key = releaseAlias
+    val secret = releaseStorePassword
+    val keySecret = releaseKeyPassword
+    doLast {
+        val store = requireNotNull(path?.takeIf { it.isFile }) {
+            "Set YMOVIE_KEYSTORE to the release keystore path. Debug signing is not allowed."
+        }
+        val alias = requireNotNull(key) { "Set YMOVIE_KEY_ALIAS" }
+        val password = requireNotNull(secret) { "Set YMOVIE_STORE_PASSWORD" }
+        requireNotNull(keySecret) { "Set YMOVIE_KEY_PASSWORD" }
+        val keys = KeyStore.getInstance(store, password.toCharArray())
+        val cert = keys.getCertificate(alias) as? X509Certificate
+        require(keys.isKeyEntry(alias) && cert != null) { "Release key alias not found" }
+        require(!alias.equals("androiddebugkey", true) &&
+            !cert.subjectX500Principal.name.contains("CN=Android Debug", true)) {
+            "Release cannot use an Android debug certificate"
+        }
+        cert.checkValidity()
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyReleaseKey) }
 
 android {
     namespace = "cn.feifeiduck.ducklog"
@@ -23,11 +59,20 @@ android {
         buildConfigField("String", "DUCKLOG_REDIRECT_URI", "\"ducklog://oauth/callback\"")
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = releaseFile
+            storePassword = releaseStorePassword
+            keyAlias = releaseAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -67,8 +112,6 @@ dependencies {
     implementation(libs.androidx.compose.material3.adaptive)
     implementation(libs.androidx.compose.material.icons)
 
-    implementation(libs.androidx.navigation3.runtime)
-    implementation(libs.androidx.navigation3.ui)
     implementation(libs.androidx.window)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.browser)
@@ -76,4 +119,6 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

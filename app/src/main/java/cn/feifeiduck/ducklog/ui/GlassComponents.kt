@@ -1,5 +1,6 @@
 package cn.feifeiduck.ducklog.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -9,31 +10,26 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -41,15 +37,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.layout.navigationBarsPadding
 import cn.feifeiduck.ducklog.theme.AccentId
 import cn.feifeiduck.ducklog.theme.DucklogMotion
 import cn.feifeiduck.ducklog.theme.DucklogTokens
@@ -57,52 +51,25 @@ import cn.feifeiduck.ducklog.theme.LocalAccent
 import cn.feifeiduck.ducklog.theme.glassSurface
 import cn.feifeiduck.ducklog.theme.isReduceMotionEnabled
 
-/** 极光背景：4 个径向光斑，18s 缓慢漂移；减少动态效果时静止。 */
 @Composable
 fun AuroraBackground(modifier: Modifier = Modifier) {
     val accent = LocalAccent.current
-    val reduce = isReduceMotionEnabled()
-    val transition = rememberInfiniteTransition("aurora")
-    val driftX by transition.animateFloat(
-        initialValue = 0f, targetValue = 26f,
+    val drift = if (isReduceMotionEnabled()) null else rememberInfiniteTransition("aurora").animateFloat(
+        initialValue = 0f, targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(DucklogMotion.AmbientDrift), RepeatMode.Reverse),
-        label = "driftX",
+        label = "light",
     )
-    val driftY by transition.animateFloat(
-        initialValue = 0f, targetValue = -22f,
-        animationSpec = infiniteRepeatable(tween(DucklogMotion.AmbientDrift), RepeatMode.Reverse),
-        label = "driftY",
-    )
-    BoxWithConstraints(modifier.fillMaxSize().background(DucklogTokens.ScreenTop)) {
-        val w = maxWidth
-        val h = maxHeight
-        val spots = listOf(
-            Quad(accent.glow1, 0.08f, -0.04f, 340.dp),
-            Quad(accent.a2, 0.96f, 0.12f, 320.dp),
-            Quad(accent.glow2, 0.62f, 0.92f, 300.dp),
-            Quad(DucklogTokens.ScreenBottom, 0.22f, 0.68f, 280.dp),
-        )
-        spots.forEachIndexed { idx, (color, fx, fy, size) ->
-            val shift = if (reduce) 0f else (if (idx % 2 == 0) driftX else driftY)
-            Box(
-                Modifier
-                    .offset(
-                        x = w * fx - size / 2 + shift.dp,
-                        y = h * fy - size / 2 - (shift * 0.8f).dp,
-                    )
-                    .size(size)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(color.copy(alpha = 0.48f), Color.Transparent),
-                        )
-                    ),
-            )
+    Canvas(modifier.fillMaxSize().background(DucklogTokens.ScreenTop)) {
+        val shift = (drift?.value ?: 0f) * 24.dp.toPx()
+        fun light(color: Color, x: Float, y: Float, radius: Float) {
+            val center = Offset(size.width * x + shift, size.height * y - shift)
+            drawCircle(Brush.radialGradient(listOf(color, Color.Transparent), center, radius), radius, center)
         }
+        light(accent.glow1.copy(alpha = 0.38f), 0.03f, 0f, 304.dp.toPx())
+        light(accent.a2.copy(alpha = 0.27f), 0.97f, 0.25f, 255.dp.toPx())
+        light(accent.glow2.copy(alpha = 0.23f), 0.8f, 0.98f, 312.dp.toPx())
     }
 }
-
-private data class Quad(val color: Color, val fx: Float, val fy: Float, val size: Dp)
 
 @Composable
 fun GlassCard(
@@ -123,110 +90,33 @@ fun PrimaryButton(
     enabled: Boolean = true,
 ) {
     val accent = LocalAccent.current
-    var pressed by remember { mutableFloatStateOf(1f) }
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
     Box(
         modifier
-            .height(44.dp)
-            .scale(pressed)
+            .heightIn(min = 50.dp)
+            .scale(if (pressed) 0.96f else 1f)
+            .alpha(if (enabled) 1f else 0.6f)
             .clip(RoundedCornerShape(DucklogTokens.RadiusButton))
             .background(Brush.linearGradient(accent.ctaGradient))
             .border(1.dp, Color.White, RoundedCornerShape(DucklogTokens.RadiusButton))
-            .pointerInput(enabled) {
-                detectTapGestures(
-                    onPress = { pressed = 0.96f; tryAwaitRelease(); pressed = 1f },
-                    onTap = { if (enabled) onClick() },
-                )
-            }
+            .clickable(interactionSource = interactions, indication = null,
+                enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 18.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, color = accent.dark, fontSize = 13.sp, fontWeight = FontWeight(640))
+        Text(text, color = accent.dark, fontSize = 15.sp, fontWeight = FontWeight(640))
     }
 }
 
 @Composable
-fun GlassChip(
-    text: String,
-    modifier: Modifier = Modifier,
-    live: Boolean = false,
-) {
-    val accent = LocalAccent.current
-    val transition = rememberInfiniteTransition("live")
-    val pulse by transition.animateFloat(
-        initialValue = 1f, targetValue = 0.4f,
-        animationSpec = infiniteRepeatable(tween(DucklogMotion.LivePulse), RepeatMode.Reverse),
-    )
-    Row(
-        modifier
-            .clip(CircleShape)
-            .background(if (live) Color(0x21D8C78C) else Color(0xBFFFFFFF))
-            .border(1.dp, Color.White, CircleShape)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (live) {
-            Box(
-                Modifier.size(6.dp).scale(if (isReduceMotionEnabled()) 1f else pulse)
-                    .clip(CircleShape).background(DucklogTokens.LiveDot)
-            )
-        }
-        Text(
-            text, fontSize = 11.sp, fontWeight = FontWeight(600),
-            color = if (live) DucklogTokens.Live else accent.deep,
-        )
-    }
+fun GlassChip(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier.clip(CircleShape).background(Color(0xE6FFFFFF))
+        .border(1.dp, Color.White, CircleShape).padding(horizontal = 11.dp, vertical = 6.dp),
+        fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+        maxLines = 1, overflow = TextOverflow.Ellipsis, color = LocalAccent.current.deep)
 }
 
-/** 进度条 + 播放中流光。 */
-@Composable
-fun AccentProgressBar(
-    progress: Float,
-    modifier: Modifier = Modifier,
-    flowing: Boolean = false,
-) {
-    val accent = LocalAccent.current
-    val transition = rememberInfiniteTransition("flow")
-    val shift by transition.animateFloat(
-        initialValue = -1f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(DucklogMotion.ProgressFlow)),
-    )
-    Box(
-        modifier.height(6.dp).clip(CircleShape).background(Color(0x1A3E2E20))
-    ) {
-        Box(
-            Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).fillMaxSize()
-                .clip(CircleShape)
-                .background(Brush.horizontalGradient(accent.progressGradient))
-        )
-        if (flowing && !isReduceMotionEnabled()) {
-            Box(
-                Modifier.offset(x = (shift * 120).dp)
-                    .width(60.dp).fillMaxSize()
-                    .background(Brush.horizontalGradient(listOf(Color.Transparent, Color(0xCCFFFFFF), Color.Transparent)))
-            )
-        }
-    }
-}
-
-@Composable
-fun ProgressRing(percent: Int, modifier: Modifier = Modifier) {
-    val accent = LocalAccent.current
-    Box(modifier.size(62.dp), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
-            drawArc(Color(0x1A3E2E20), 0f, 360f, false, style = Stroke(6.dp.toPx()))
-            drawArc(
-                accent.a3, -90f, 360f * percent / 100f, false,
-                style = Stroke(6.dp.toPx(), cap = StrokeCap.Round),
-            )
-        }
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("$percent%", color = accent.deep, fontSize = 14.sp, fontWeight = FontWeight(760))
-        }
-    }
-}
-
-/** 年度热力图：4 级色阶。 */
 @Composable
 fun HeatmapGrid(levels: List<Int>, modifier: Modifier = Modifier) {
     val accent = LocalAccent.current
@@ -242,7 +132,7 @@ fun HeatmapGrid(levels: List<Int>, modifier: Modifier = Modifier) {
                         else -> Color(0x0F3E2E20)
                     }
                     Box(
-                        Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(color)
+                        Modifier.weight(1f).height(13.dp).clip(RoundedCornerShape(3.dp)).background(color)
                     )
                 }
             }
@@ -250,49 +140,38 @@ fun HeatmapGrid(levels: List<Int>, modifier: Modifier = Modifier) {
     }
 }
 
-/** 主色调切换器：6 套预设，常驻于设置页与大屏顶栏。 */
 @Composable
-fun AccentSwitcher(
-    current: AccentId,
-    onSelect: (AccentId) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier.glassSurface(999.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text("主色调", fontSize = 11.sp, fontWeight = FontWeight(660), color = DucklogTokens.Muted)
-        AccentId.entries.forEach { id ->
-            val selected = id == current
-            Box(
-                Modifier.size(26.dp)
-                    .scale(if (selected) 1.14f else 1f)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(
-                            cn.feifeiduck.ducklog.theme.AccentPalette.getValue(id).let {
-                                listOf(it.a1, it.a2, it.a3, it.a4)
-                            }
-                        )
-                    )
-                    .border(2.dp, Color.White, CircleShape)
-                    .clickable { onSelect(id) },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (selected) Box(Modifier.size(5.dp).clip(CircleShape).background(Color.White))
+fun AccentSwitcher(current: AccentId, onSelect: (AccentId) -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier.widthIn(max = 420.dp).fillMaxWidth().glassSurface(22.dp).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("主题色", color = DucklogTokens.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text(current.label, color = LocalAccent.current.deep, fontSize = 13.sp)
+        }
+        Row(Modifier.fillMaxWidth().selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+            AccentId.entries.forEach { id ->
+                val palette = cn.feifeiduck.ducklog.theme.AccentPalette.getValue(id)
+                val active = current == id
+                Box(Modifier.weight(1f).height(48.dp).clip(CircleShape)
+                    .selectable(selected = active, role = Role.RadioButton) { onSelect(id) }
+                    .semantics { contentDescription = id.label }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(38.dp).border(1.5.dp, if (active) palette.deep else Color.Transparent, CircleShape)
+                        .padding(3.dp).clip(CircleShape).background(Brush.linearGradient(palette.ctaGradient)),
+                        contentAlignment = Alignment.Center) {
+                        if (active) Icon(Icons.Outlined.Check, null, tint = palette.dark, modifier = Modifier.size(18.dp))
+                    }
+                }
             }
         }
-        Text(current.label, fontSize = 11.sp, fontWeight = FontWeight(700), color = LocalAccent.current.deep)
     }
 }
 
 /** 浅色通透极简扁平 Ymovie 品牌标识（随主色调动态联动）。 */
 @Composable
 fun YmovieLogo(
+    modifier: Modifier = Modifier,
     size: Dp = 64.dp,
     corner: Dp = size * 0.28f,
-    modifier: Modifier = Modifier,
 ) {
     val accent = LocalAccent.current
     Box(
@@ -383,7 +262,39 @@ fun YmovieLogo(
     }
 }
 
-/** Compact 形态：悬浮胶囊 Dock。 */
+@Composable
+fun Segments(labels: List<String>, selected: Int, select: (Int) -> Unit, modifier: Modifier = Modifier) {
+    val accent = LocalAccent.current
+    Row(modifier.fillMaxWidth().glassSurface(20.dp).padding(4.dp).selectableGroup()) {
+        labels.forEachIndexed { index, label ->
+            val active = index == selected
+            val fill by animateColorAsState(if (active) accent.soft else Color.Transparent, label = "selection")
+            Box(Modifier.weight(1f).heightIn(min = 42.dp).clip(RoundedCornerShape(16.dp)).background(fill)
+                .selectable(active, role = Role.Tab) { select(index) }, contentAlignment = Alignment.Center) {
+                Text(label, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 14.sp, color = if (active) accent.deep else DucklogTokens.Muted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabButton(label: String, icon: ImageVector, active: Boolean, onSelect: () -> Unit,
+    modifier: Modifier = Modifier, compact: Boolean = false) {
+    val accent = LocalAccent.current
+    val tint by animateColorAsState(if (active) accent.deep else DucklogTokens.Muted, tween(160), label = "tab color")
+    val fill by animateColorAsState(if (active) accent.soft else Color.Transparent, tween(180), label = "tab fill")
+    val shape = RoundedCornerShape(20.dp)
+    Column(modifier.clip(shape).background(fill)
+        .border(1.dp, if (active) accent.a3.copy(alpha = 0.6f) else Color.Transparent, shape)
+        .selectable(active, role = Role.Tab, onClick = onSelect),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(icon, if (compact) label else null, tint = tint, modifier = Modifier.size(22.dp))
+        if (!compact) Text(label, fontSize = 11.sp, lineHeight = 16.sp,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, color = tint, maxLines = 1)
+    }
+}
+
 @Composable
 fun FloatingDock(
     tabs: List<Pair<String, ImageVector>>,
@@ -391,36 +302,19 @@ fun FloatingDock(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val accent = LocalAccent.current
-    Row(
-        modifier
-            .navigationBarsPadding()
-            .height(64.dp)
-            .fillMaxWidth(0.88f)
-            .glassSurface(999.dp, elevated = true)
-            .padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.SpaceAround,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        tabs.forEachIndexed { index, (label, icon) ->
-            val on = index == selected
-            Column(
-                Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (on) Brush.linearGradient(accent.activeGradient) else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)))
-                    .clickable { onSelect(index) }
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Icon(icon, null, tint = if (on) accent.deep else DucklogTokens.Faint, modifier = Modifier.size(20.dp))
-                Text(label, fontSize = 9.5.sp, fontWeight = FontWeight(600), color = if (on) accent.deep else DucklogTokens.Faint)
+    BoxWithConstraints(modifier.navigationBarsPadding().padding(horizontal = 16.dp).widthIn(max = 440.dp).fillMaxWidth()) {
+        val compact = maxHeight < 440.dp
+        Row(Modifier.fillMaxWidth().glassSurface(34.dp, elevated = true)
+            .background(Color(0x9EFFFFFF)).padding(6.dp).selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+            tabs.forEachIndexed { index, (label, icon) ->
+                TabButton(label, icon, selected == index, { onSelect(index) },
+                    Modifier.weight(1f).height(if (compact) 48.dp else 54.dp), compact)
             }
         }
     }
 }
 
-/** Expanded 形态：常驻导航 Rail（大屏与折叠屏展开态）。 */
 @Composable
 fun NavRail(
     tabs: List<Pair<String, ImageVector>>,
@@ -428,27 +322,14 @@ fun NavRail(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val accent = LocalAccent.current
-    Column(
-        modifier.width(76.dp).background(Color(0x9EFFFFFF))
-            .padding(vertical = 16.dp, horizontal = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    Column(modifier.width(80.dp).fillMaxHeight().background(Color(0x99FFFFFF))
+        .statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState())
+        .padding(vertical = 18.dp, horizontal = 9.dp).selectableGroup(),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         YmovieLogo(size = 40.dp, corner = 13.dp)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(12.dp))
         tabs.forEachIndexed { index, (label, icon) ->
-            val on = index == selected
-            Column(
-                Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                    .background(if (on) Brush.linearGradient(accent.activeGradient) else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)))
-                    .clickable { onSelect(index) },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Icon(icon, null, tint = if (on) accent.deep else DucklogTokens.Faint, modifier = Modifier.size(18.dp))
-                Text(label, fontSize = 9.sp, color = if (on) accent.deep else DucklogTokens.Faint)
-            }
+            TabButton(label, icon, selected == index, { onSelect(index) }, Modifier.size(60.dp))
         }
     }
 }

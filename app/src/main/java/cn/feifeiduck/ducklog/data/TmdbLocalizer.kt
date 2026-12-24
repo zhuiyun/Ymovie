@@ -4,8 +4,9 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -14,7 +15,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -57,7 +57,7 @@ object TmdbLocalizer {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val cache = ConcurrentHashMap<String, LocalizedMeta>()
     private val semaphore = Semaphore(6)
-    @Volatile
+    private val cacheLock = Mutex()
     private var diskLoaded = false
 
     private const val UA = "YmovieAndroid/1.0 (https://github.com/zhuiyun/Ymovie)"
@@ -67,7 +67,7 @@ object TmdbLocalizer {
     private fun ensureDiskLoaded(context: Context) {
         if (diskLoaded) return
         diskLoaded = true
-        runCatching {
+        attempt {
             val file = cacheFile(context)
             if (file.exists()) {
                 val map = json.decodeFromString<Map<String, LocalizedMeta>>(file.readText())
@@ -77,7 +77,7 @@ object TmdbLocalizer {
     }
 
     private fun persistCache(context: Context) {
-        runCatching {
+        attempt {
             cacheFile(context).writeText(json.encodeToString(cache.toMap()))
         }
     }
@@ -100,10 +100,10 @@ object TmdbLocalizer {
      * - 第二步：有 imdbId 的直接拼 Metahub 公开海报 CDN；无 imdbId 的走 Bangumi 公开 API 补全中文名与海报
      */
     suspend fun fetchBatchKeys(context: Context, items: List<MediaLookupKey>): Map<String, LocalizedMeta> =
-        coroutineScope {
-            ensureDiskLoaded(context)
+        withContext(Dispatchers.IO) {
+            cacheLock.withLock { ensureDiskLoaded(context) }
             val unique = items.filter { it.tmdbId > 0L }.distinctBy { cacheKey(it.type, it.tmdbId) }
-            if (unique.isEmpty()) return@coroutineScope emptyMap()
+            if (unique.isEmpty()) return@withContext emptyMap()
 
             val missing = unique.filter { item ->
                 val cached = cache[cacheKey(item.type, item.tmdbId)]
@@ -112,7 +112,9 @@ object TmdbLocalizer {
 
             // 1. 一次批量请求 Wikidata 获取全部简体中文片名
             val wikidataTitles = if (missing.isNotEmpty()) {
-                runCatching { fetchWikidataZhBatch(missing) }.getOrDefault(emptyMap())
+                missing.chunked(50).fold(mutableMapOf<String, String>()) { map, page ->
+                    map.apply { putAll(attempt { fetchWikidataZhBatch(page) }.getOrDefault(emptyMap())) }
+                }
             } else emptyMap()
 
             // 2. 为缺少海报或缺少中文名的条目补全（Metahub 直链 / IMDb CDN / Bangumi 兜底）
@@ -152,7 +154,7 @@ object TmdbLocalizer {
             }.awaitAll().filterNotNull().toMap()
 
             if (updated.isNotEmpty()) {
-                withContext(Dispatchers.IO) { persistCache(context) }
+                cacheLock.withLock { persistCache(context) }
             }
 
             unique.mapNotNull { item ->
@@ -168,7 +170,7 @@ object TmdbLocalizer {
             val movieTmdbToKey = HashMap<String, String>()
             val tvTmdbToKey = HashMap<String, String>()
 
-            items.take(60).forEach { item ->
+            items.forEach { item ->
                 val key = cacheKey(item.type, item.tmdbId)
                 item.imdbId?.takeIf { it.startsWith("tt") }?.let { imdb ->
                     imdbToKeys.getOrPut(imdb) { mutableListOf() }.add(key)
@@ -222,10 +224,10 @@ object TmdbLocalizer {
                 else -> 0
             }
 
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
+            http.newCall(req).read { resp ->
+                if (!resp.isSuccessful) return@read
                 val root = json.parseToJsonElement(resp.body.string()).jsonObject
-                val bindings = (root["results"] as? JsonObject)?.get("bindings") as? JsonArray ?: return@use
+                val bindings = (root["results"] as? JsonObject)?.get("bindings") as? JsonArray ?: return@read
                 for (el in bindings) {
                     val row = el as? JsonObject ?: continue
                     val label = (row["zh"] as? JsonObject)?.str("value")?.takeIf { it.isNotBlank() } ?: continue
@@ -255,25 +257,25 @@ object TmdbLocalizer {
         }
 
     private suspend fun fetchImdbPoster(imdbId: String): String? = withContext(Dispatchers.IO) {
-        runCatching {
+        attempt {
             val first = imdbId.firstOrNull()?.lowercaseChar() ?: 't'
             val req = Request.Builder()
                 .url("https://v3.sg.media-imdb.com/suggestion/$first/$imdbId.json")
                 .header("User-Agent", UA)
                 .get()
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
+            http.newCall(req).read { resp ->
+                if (!resp.isSuccessful) return@read null
                 val root = json.parseToJsonElement(resp.body.string()).jsonObject
-                val arr = root["d"] as? JsonArray ?: return@use null
-                val firstObj = arr.firstOrNull() as? JsonObject ?: return@use null
+                val arr = root["d"] as? JsonArray ?: return@read null
+                val firstObj = arr.firstOrNull() as? JsonObject ?: return@read null
                 (firstObj["i"] as? JsonObject)?.str("imageUrl")
             }
         }.getOrNull()
     }
 
     private suspend fun searchBangumiSingle(keyword: String): LocalizedMeta? = withContext(Dispatchers.IO) {
-        runCatching {
+        attempt {
             val body = """{"keyword":${json.encodeToString(keyword)},"filter":{"type":[2,6]}}"""
                 .toRequestBody("application/json".toMediaType())
             val req = Request.Builder()
@@ -282,11 +284,12 @@ object TmdbLocalizer {
                 .header("Content-Type", "application/json")
                 .post(body)
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
+            http.newCall(req).read { resp ->
+                if (!resp.isSuccessful) return@read null
                 val root = json.parseToJsonElement(resp.body.string()).jsonObject
-                val first = (root["data"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@use null
+                val first = (root["data"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@read null
                 val nameCn = first.str("name_cn")?.takeIf { it.isNotBlank() } ?: first.str("name")
+                if (!keyword.equals(nameCn, true) && !keyword.equals(first.str("name"), true)) return@read null
                 val images = first["images"] as? JsonObject
                 val poster = images?.str("common") ?: images?.str("large") ?: first.str("image")
                 val summary = first.str("summary")?.takeIf { it.isNotBlank() }
@@ -300,9 +303,10 @@ object TmdbLocalizer {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return@withContext emptyList()
         val results = mutableListOf<MediaItem>()
+        var received = false
 
         // 1. Bangumi 公开中文搜索（电影/三次元剧集/动画）
-        runCatching {
+        attempt {
             val body = """{"keyword":${json.encodeToString(trimmed)},"filter":{"type":[2,6]}}"""
                 .toRequestBody("application/json".toMediaType())
             val req = Request.Builder()
@@ -311,10 +315,11 @@ object TmdbLocalizer {
                 .header("Content-Type", "application/json")
                 .post(body)
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
+            http.newCall(req).read { resp ->
+                if (!resp.isSuccessful) return@read
                 val root = json.parseToJsonElement(resp.body.string()).jsonObject
-                val arr = root["data"] as? JsonArray ?: return@use
+                val arr = root["data"] as? JsonArray ?: return@read
+                received = true
                 for (el in arr) {
                     val obj = el as? JsonObject ?: continue
                     val id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: continue
@@ -332,7 +337,8 @@ object TmdbLocalizer {
                         year = year,
                         poster = poster,
                         score = score,
-                        type = "show",
+                        type = "subject",
+                        source = MediaSource.BANGUMI,
                         overview = summary,
                     )
                 }
@@ -341,7 +347,7 @@ object TmdbLocalizer {
 
         // 2. 如果 Bangumi 结果较少，补充 IMDb 公开联想 CDN（无 403）
         if (results.size < 4) {
-            runCatching {
+            attempt {
                 val q = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
                 val first = trimmed.firstOrNull()?.lowercaseChar()?.takeIf { it in 'a'..'z' || it in '0'..'9' } ?: 'a'
                 val req = Request.Builder()
@@ -349,10 +355,11 @@ object TmdbLocalizer {
                     .header("User-Agent", UA)
                     .get()
                     .build()
-                http.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
+                http.newCall(req).read { resp ->
+                    if (!resp.isSuccessful) return@read
                     val root = json.parseToJsonElement(resp.body.string()).jsonObject
-                    val arr = root["d"] as? JsonArray ?: return@use
+                    val arr = root["d"] as? JsonArray ?: return@read
+                    received = true
                     for (el in arr) {
                         val obj = el as? JsonObject ?: continue
                         val imdb = obj.str("id")?.takeIf { it.startsWith("tt") } ?: continue
@@ -361,7 +368,8 @@ object TmdbLocalizer {
                         val poster = (obj["i"] as? JsonObject)?.str("imageUrl") ?: metahubPoster(imdb)
                         val qid = obj.str("qid").orEmpty()
                         results += MediaItem(
-                            id = imdb.removePrefix("tt").toLongOrNull() ?: title.hashCode().toLong(),
+                            imdb = imdb,
+                            source = MediaSource.IMDB,
                             title = title,
                             year = year,
                             poster = poster,
@@ -371,7 +379,8 @@ object TmdbLocalizer {
                 }
             }
         }
-        results.distinctBy { it.title }
+        check(received || results.isNotEmpty()) { "在线查询失败，请稍后重试" }
+        results.distinctBy { it.key }
     }
 
     private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
