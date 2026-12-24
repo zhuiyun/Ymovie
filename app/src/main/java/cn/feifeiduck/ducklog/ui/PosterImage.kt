@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -113,7 +114,10 @@ fun PosterImage(url: String?, modifier: Modifier = Modifier, corner: Dp = 14.dp,
             }
             val loaded = bitmap
             if (loaded != null) {
-                Image(loaded.asImageBitmap(), title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                // Portrait artwork often places the subject in the upper third below the title.
+                val focus = if (landscape && loaded.height > loaded.width) BiasAlignment(0f, -0.52f) else Alignment.Center
+                Image(loaded.asImageBitmap(), title, alignment = focus,
+                    contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
                 Box(Modifier.fillMaxSize().posterArt(title.orEmpty(), accent), contentAlignment = Alignment.BottomStart) {
                     if (!landscape && !title.isNullOrBlank() && target >= 320) {
@@ -129,7 +133,7 @@ fun PosterImage(url: String?, modifier: Modifier = Modifier, corner: Dp = 14.dp,
 /** A lightweight original landscape for offline artwork. Its palette is purely decorative. */
 private fun Modifier.posterArt(title: String, accent: AccentColors) = drawWithCache {
     val variant = title.fold(0) { sum, c -> (sum * 31 + c.code) and 0xffff }
-    val colors = when (variant % 5) {
+    val colors = when ((variant xor (variant shr 6)) % 5) {
         0 -> listOf(Color(0xFF413656), Color(0xFFB47388), Color(0xFFFFC398))
         1 -> listOf(Color(0xFF143E49), Color(0xFF589790), Color(0xFFF3D8A0))
         2 -> listOf(Color(0xFF24354D), Color(0xFF577795), Color(0xFFF0BE98))
